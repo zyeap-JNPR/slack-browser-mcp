@@ -49,7 +49,7 @@ async function callSlackApi(method, params) {
   if (!resp.ok) {
     throw new Error(`Slack HTTP ${resp.status} (${baseUrl}${method})`);
   }
-  return { ok: true, data: await resp.json() };
+  return { ok: true, data: await resp.json(), baseUrl, token };
 }
 
 if (!globalThis.__slackBrowserMcpLoaded) {
