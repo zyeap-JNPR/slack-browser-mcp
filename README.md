@@ -1,0 +1,85 @@
+# slack-browser-mcp
+
+A zero-dependency, read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for Slack that executes API reads inside your existing Chromium browser (Chrome or Microsoft Edge) Slack session.
+
+## Why?
+
+Enterprise Slack workspaces frequently detect and revoke `xoxc`/`xoxd` tokens extracted into standalone CLI tools (due to TLS/JA3 fingerprint, `User-Agent`, or `dbd` cookie mismatches), causing repeated forced sign-outs and token rotation.
+
+By running read-only API calls inside your browser via a minimal Manifest V3 extension, requests use your browser's native TLS fingerprint, `User-Agent`, `HttpOnly` cookies, and live `xoxc-` token from `localStorage`. No Slack credentials are ever written to disk.
+
+## Architecture
+
+- **`server.mjs`**: Zero-dependency Node.js (`>=20`) stdio MCP server + `127.0.0.1:17389` HTTP long-poll bridge. Multiple MCP client sessions are supported automatically via `/call` forwarding.
+- **`extension/`**: Minimal Manifest V3 extension for Chrome and Microsoft Edge, scoped strictly to `https://*.slack.com/*` and `http://127.0.0.1/*`.
+- **Defense-in-depth read-only allowlist**: Enforced independently in `server.mjs`, `extension/background.js`, and `extension/content.js`. Write methods cannot be invoked.
+- **RAM-only session cache**: Once an `https://app.slack.com` tab initializes the session, `{ token, baseUrl }` is cached in `chrome.storage.session` (cleared on browser exit), allowing calls to continue even after closing the Slack tab.
+- **Localhost authentication**: All bridge endpoints require a randomly generated `X-Bridge-Token` stored at `~/.config/slack-browser-mcp/token` (`0600`) and verified with `crypto.timingSafeEqual`.
+
+## Available Tools (Read-Only)
+
+| Tool | Slack API Method | Description |
+|------|------------------|-------------|
+| `slack_auth_test` | `auth.test` | Verify active browser Slack session and workspace |
+| `slack_channels_me` | `users.conversations` | List channels/DMs you are a member of |
+| `slack_channels_list` | `conversations.list` | List workspace channels |
+| `slack_conversations_history` | `conversations.history` | Read messages from a channel or DM by ID |
+| `slack_conversations_replies` | `conversations.replies` | Read replies in a thread |
+| `slack_search_messages` | `search.messages` | Search messages using Slack query syntax |
+| `slack_users_info` | `users.info` | Look up user profile by user ID |
+| `slack_users_lookup_email` | `users.lookupByEmail` | Look up user by email address |
+| `slack_usergroups_list` | `usergroups.list` | List workspace user groups |
+
+## Setup
+
+### 1. Clone and generate the local bridge token
+
+```bash
+git clone https://github.com/zyeap-JNPR/slack-browser-mcp.git
+cd slack-browser-mcp
+node -e 'import("./server.mjs").then(m => { m.ensureToken(); console.log("Token saved to ~/.config/slack-browser-mcp/token"); })'
+```
+
+Copy the token to your clipboard (macOS):
+
+```bash
+pbcopy < ~/.config/slack-browser-mcp/token
+```
+
+### 2. Load the unpacked browser extension
+
+1. Open `chrome://extensions` (Chrome) or `edge://extensions` (Edge).
+2. Enable **Developer mode**.
+3. Click **Load unpacked** and select the `extension/` directory from this repo.
+4. Click the **Slack Browser MCP Bridge** extension icon, paste the bridge token, and click **Save & Connect**.
+5. Open (or reload) an `https://app.slack.com` tab once to initialize the session. Keep the extension enabled in only one browser at a time.
+
+### 3. Configure your MCP client
+
+Example stdio MCP configuration (e.g. `~/.copilot/mcp-config.json`):
+
+```json
+{
+  "mcpServers": {
+    "slack": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/absolute/path/to/slack-browser-mcp/server.mjs"]
+    }
+  }
+}
+```
+
+Set `SLACK_BROWSER_MCP_PORT` (and the port field in the extension popup) if you need to change the default port (`17389`).
+
+## Tests
+
+All tests run completely offline using Node's built-in test runner:
+
+```bash
+node --test server.test.mjs
+```
+
+## License
+
+MIT

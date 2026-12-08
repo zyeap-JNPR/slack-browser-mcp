@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createBridge, handleRpc, TOOLS } from "./server.mjs";
+
+test("MCP initialize and tools/list expose read-only tools", async () => {
+  const init = await handleRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, async () => ({}));
+  assert.equal(init.result.serverInfo.name, "slack-browser-mcp");
+
+  const list = await handleRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, async () => ({}));
+  assert.equal(list.result.tools.length, TOOLS.length);
+  for (const t of list.result.tools) {
+    assert.equal(t.annotations.readOnlyHint, true, `${t.name} must be readOnlyHint`);
+  }
+});
+
+test("tools/call validates required args and formats response", async () => {
+  const bad = await handleRpc(
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "slack_conversations_history", arguments: {} } },
+    async () => ({})
+  );
+  assert.equal(bad.result.isError, true);
+  assert.match(bad.result.content[0].text, /Missing required string parameter: channel/);
+
+  let seen;
+  const ok = await handleRpc(
+    {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "slack_search_messages", arguments: { query: "test", count: 500 } },
+    },
+    async (method, params) => {
+      seen = { method, params };
+      return { ok: true, messages: { matches: [] } };
+    }
+  );
+  assert.equal(seen.method, "search.messages");
+  assert.equal(seen.params.count, 100); // clamped to max
+  assert.equal(ok.result.isError, false);
+});
+
+test("bridge enforces auth, blocks write methods, and completes poll/reply + /call", async () => {
+  const token = "0123456789abcdef0123456789abcdef";
+  const bridge = createBridge({ token, port: 0, pollTimeoutMs: 2000, requestTimeoutMs: 5000 });
+  const { owner, port } = await bridge.start();
+  assert.equal(owner, true);
+
+  try {
+    // Unauthorized request rejected
+    const unauth = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { "X-Bridge-Token": "wrong" },
+    });
+    assert.equal(unauth.status, 401);
+
+    // Non-allowlisted write method rejected
+    await assert.rejects(
+      () => bridge.dispatch("chat.postMessage", { channel: "C1", text: "hi" }),
+      /not allowed/
+    );
+
+    // Simulate extension polling while a secondary client invokes /call
+    const pollPromise = fetch(`http://127.0.0.1:${port}/poll`, {
+      headers: { "X-Bridge-Token": token },
+    });
+
+    const secondary = createBridge({ token, port, requestTimeoutMs: 5000 });
+    const callPromise = secondary.callViaHttp("auth.test", {});
+
+    const pollResp = await pollPromise;
+    assert.equal(pollResp.status, 200);
+    const job = await pollResp.json();
+    assert.equal(job.method, "auth.test");
+
+    const replyResp = await fetch(`http://127.0.0.1:${port}/reply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Bridge-Token": token },
+      body: JSON.stringify({ id: job.id, ok: true, data: { ok: true, team: "LocalMock" } }),
+    });
+    assert.equal(replyResp.status, 200);
+
+    const result = await callPromise;
+    assert.equal(result.team, "LocalMock");
+  } finally {
+    await bridge.close();
+  }
+});
