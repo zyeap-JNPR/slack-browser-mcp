@@ -256,6 +256,7 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
   const queue = [];
   const waiters = [];
   const pending = new Map();
+  let owner = false;
 
   function dispatch(method, params) {
     if (!ALLOWED_METHODS.has(method)) {
@@ -266,7 +267,9 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error("Timed out waiting for Edge extension. Is Microsoft Edge open with the Slack tab and extension enabled?"));
+        const idx = queue.indexOf(job);
+        if (idx >= 0) queue.splice(idx, 1);
+        reject(new Error("Timed out waiting for browser extension. Is Chrome/Edge open with the Slack tab and extension enabled?"));
       }, requestTimeoutMs);
       pending.set(id, { resolve, reject, timer });
 
@@ -356,11 +359,18 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
 
   async function start() {
     return new Promise((resolve, reject) => {
-      server.once("error", (err) => {
-        if (err.code === "EADDRINUSE") resolve({ owner: false, port });
-        else reject(err);
-      });
+      const onError = (err) => {
+        if (err.code === "EADDRINUSE") {
+          owner = false;
+          resolve({ owner: false, port });
+        } else {
+          reject(err);
+        }
+      };
+      server.once("error", onError);
       server.listen(port, "127.0.0.1", () => {
+        server.removeListener("error", onError);
+        owner = true;
         resolve({ owner: true, port: server.address().port });
       });
     });
@@ -378,7 +388,21 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
     return json.data;
   }
 
+  async function call(method, params) {
+    if (owner) return dispatch(method, params);
+    try {
+      return await callViaHttp(method, params);
+    } catch (err) {
+      if (err?.cause?.code === "ECONNREFUSED" || /fetch failed|ECONNREFUSED/i.test(err.message)) {
+        const res = await start();
+        return res.owner ? dispatch(method, params) : callViaHttp(method, params);
+      }
+      throw err;
+    }
+  }
+
   function close() {
+    owner = false;
     for (const w of waiters) {
       clearTimeout(w.timer);
       w.res.end();
@@ -392,7 +416,7 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
     return new Promise((resolve) => server.close(() => resolve()));
   }
 
-  return { start, dispatch, callViaHttp, close, server };
+  return { start, dispatch, callViaHttp, call, close, server };
 }
 
 export async function handleRpc(msg, callSlack) {
@@ -487,7 +511,7 @@ async function main() {
     `[slack-browser-mcp] ${owner ? "bridge listening" : "forwarding to existing bridge"} on 127.0.0.1:${port}\n`
   );
 
-  const callSlack = (method, params) => (owner ? bridge.dispatch(method, params) : bridge.callViaHttp(method, params));
+  const callSlack = (method, params) => bridge.call(method, params);
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", async (line) => {

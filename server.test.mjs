@@ -88,6 +88,55 @@ test("bridge enforces auth, blocks write methods, and completes poll/reply + /ca
   }
 });
 
+test("bridge drops timed-out jobs from queue and promotes secondary on primary exit", async () => {
+  const token = "0123456789abcdef0123456789abcdef";
+  const primary = createBridge({ token, port: 0, pollTimeoutMs: 150, requestTimeoutMs: 80 });
+  const { owner, port } = await primary.start();
+  assert.equal(owner, true);
+
+  let secondary;
+  try {
+    // Timed-out job must not remain queued for a later poller
+    await assert.rejects(() => primary.dispatch("auth.test", {}), /Timed out/);
+    const pollAfterTimeout = await fetch(`http://127.0.0.1:${port}/poll`, {
+      headers: { "X-Bridge-Token": token },
+    });
+    assert.equal(pollAfterTimeout.status, 204);
+
+    // Secondary starts as follower, then takes over when primary closes
+    secondary = createBridge({ token, port, pollTimeoutMs: 1000, requestTimeoutMs: 3000 });
+    const secStart = await secondary.start();
+    assert.equal(secStart.owner, false);
+
+    await primary.close();
+
+    const callPromise = secondary.call("auth.test", {});
+    // Poll until secondary has taken over the port and queued the job
+    let pollResp;
+    for (let i = 0; i < 20; i++) {
+      try {
+        pollResp = await fetch(`http://127.0.0.1:${port}/poll`, { headers: { "X-Bridge-Token": token } });
+        if (pollResp.status === 200) break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    assert.equal(pollResp.status, 200);
+    const job = await pollResp.json();
+    await fetch(`http://127.0.0.1:${port}/reply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Bridge-Token": token },
+      body: JSON.stringify({ id: job.id, ok: true, data: { ok: true, promoted: true } }),
+    });
+
+    const result = await callPromise;
+    assert.equal(result.promoted, true);
+  } finally {
+    await primary.close();
+    if (secondary) await secondary.close();
+  }
+});
+
 test("mergeMcpConfig preserves existing entries and writes slack config", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "slack-browser-mcp-test-"));
   const cfgPath = path.join(tmpDir, "mcp.json");
