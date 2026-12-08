@@ -10,6 +10,8 @@ By running read-only API calls inside your browser via a minimal Manifest V3 ext
 
 ## Architecture
 
+See [docs/architecture.md](docs/architecture.md) for the end-to-end flow diagram, request lifecycle, and security boundaries.
+
 - **`server.mjs`**: Zero-dependency Node.js (`>=20`) stdio MCP server + `127.0.0.1:17389` HTTP long-poll bridge. Multiple MCP client sessions are supported automatically via `/call` forwarding.
 - **`extension/`**: Minimal Manifest V3 extension for Chrome and Microsoft Edge, scoped strictly to `https://*.slack.com/*` and `http://127.0.0.1/*`.
 - **Defense-in-depth read-only allowlist**: Enforced independently in `server.mjs`, `extension/background.js`, and `extension/content.js`. Write methods cannot be invoked.
