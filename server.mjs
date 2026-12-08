@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_PORT = Number(process.env.SLACK_BROWSER_MCP_PORT || 17389);
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -511,9 +512,95 @@ async function main() {
   rl.on("close", shutdown);
 }
 
+export function mergeMcpConfig(filePath, rootKey, serverEntry) {
+  let data = {};
+  if (fs.existsSync(filePath)) {
+    data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  }
+  if (!data[rootKey] || typeof data[rootKey] !== "object") {
+    data[rootKey] = {};
+  }
+  data[rootKey].slack = serverEntry;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  return filePath;
+}
+
+function copyToClipboard(text) {
+  const candidates =
+    process.platform === "darwin"
+      ? [["pbcopy", []]]
+      : process.platform === "win32"
+        ? [["clip", []]]
+        : [["wl-copy", []], ["xclip", ["-selection", "clipboard"]]];
+  for (const [cmd, args] of candidates) {
+    const res = spawnSync(cmd, args, { input: text, stdio: ["pipe", "ignore", "ignore"] });
+    if (res.status === 0) return cmd;
+  }
+  return null;
+}
+
+function getClientTargets(serverPath) {
+  const home = os.homedir();
+  const vscodePath =
+    process.platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Code", "User", "mcp.json")
+      : process.platform === "win32"
+        ? path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "Code", "User", "mcp.json")
+        : path.join(home, ".config", "Code", "User", "mcp.json");
+  const entry = { type: "stdio", command: "node", args: [serverPath] };
+  return {
+    "copilot-cli": { filePath: path.join(home, ".copilot", "mcp-config.json"), rootKey: "mcpServers", entry: { tools: ["*"], ...entry } },
+    vscode: { filePath: vscodePath, rootKey: "servers", entry },
+  };
+}
+
+function runSetup(argv) {
+  const token = ensureToken();
+  const serverPath = fileURLToPath(import.meta.url);
+  const extDir = path.join(path.dirname(serverPath), "extension");
+  const clipCmd = copyToClipboard(token);
+  const targets = getClientTargets(serverPath);
+
+  const writeArg = argv.find((a) => a.startsWith("--write="));
+  if (writeArg) {
+    const requested = writeArg.slice("--write=".length).split(",").map((s) => s.trim()).filter(Boolean);
+    const keys = requested.includes("all") ? Object.keys(targets) : requested;
+    for (const key of keys) {
+      const t = targets[key];
+      if (!t) throw new Error(`Unknown --write target "${key}". Supported: ${Object.keys(targets).join(", ")}, all`);
+      mergeMcpConfig(t.filePath, t.rootKey, t.entry);
+      console.log(`Updated ${key} config: ${t.filePath}`);
+    }
+  }
+
+  console.log("\n=== slack-browser-mcp setup ===");
+  console.log(`Bridge token: ~/.config/slack-browser-mcp/token${clipCmd ? ` (copied to clipboard via ${clipCmd})` : ""}`);
+  console.log(`Extension folder: ${extDir}`);
+  console.log("\n1. Open chrome://extensions or edge://extensions");
+  console.log("2. Enable Developer mode -> Load unpacked -> select the extension folder above");
+  console.log("3. Click the Slack Browser MCP Bridge icon -> paste token -> Save & Connect");
+  console.log("4. Open or reload https://app.slack.com once\n");
+  if (!writeArg) {
+    console.log("Auto-configure a client (optional):");
+    console.log(`  node ${JSON.stringify(serverPath)} --setup --write=vscode`);
+    console.log(`  node ${JSON.stringify(serverPath)} --setup --write=copilot-cli`);
+    console.log(`  node ${JSON.stringify(serverPath)} --setup --write=all\n`);
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((err) => {
-    process.stderr.write(`[slack-browser-mcp] fatal: ${err.message}\n`);
-    process.exit(1);
-  });
+  if (process.argv.includes("--setup")) {
+    try {
+      runSetup(process.argv.slice(2));
+    } catch (err) {
+      process.stderr.write(`[slack-browser-mcp] setup error: ${err.message}\n`);
+      process.exit(1);
+    }
+  } else {
+    main().catch((err) => {
+      process.stderr.write(`[slack-browser-mcp] fatal: ${err.message}\n`);
+      process.exit(1);
+    });
+  }
 }

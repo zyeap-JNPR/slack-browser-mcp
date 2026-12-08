@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { createBridge, handleRpc, TOOLS } from "./server.mjs";
+import { createBridge, handleRpc, mergeMcpConfig, TOOLS } from "./server.mjs";
 
 test("MCP initialize and tools/list expose read-only tools", async () => {
   const init = await handleRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, async () => ({}));
@@ -82,5 +85,19 @@ test("bridge enforces auth, blocks write methods, and completes poll/reply + /ca
     assert.equal(result.team, "LocalMock");
   } finally {
     await bridge.close();
+  }
+});
+
+test("mergeMcpConfig preserves existing entries and writes slack config", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "slack-browser-mcp-test-"));
+  const cfgPath = path.join(tmpDir, "mcp.json");
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({ servers: { existing: { command: "echo" } } }));
+    mergeMcpConfig(cfgPath, "servers", { type: "stdio", command: "node", args: ["/tmp/server.mjs"] });
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.deepEqual(parsed.servers.existing, { command: "echo" });
+    assert.equal(parsed.servers.slack.command, "node");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

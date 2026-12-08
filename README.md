@@ -34,18 +34,22 @@ See [docs/architecture.md](docs/architecture.md) for the end-to-end flow diagram
 
 ## Setup
 
-### 1. Clone and generate the local bridge token
+### 1. Clone and run `--setup`
 
 ```bash
 git clone https://github.com/zyeap-JNPR/slack-browser-mcp.git
 cd slack-browser-mcp
-node -e 'import("./server.mjs").then(m => { m.ensureToken(); console.log("Token saved to ~/.config/slack-browser-mcp/token"); })'
+node server.mjs --setup
 ```
 
-Copy the token to your clipboard (macOS):
+`--setup` generates `~/.config/slack-browser-mcp/token` (`0600`), copies it to your clipboard, and prints the exact `extension/` path.
+
+You can also auto-configure VS Code Copilot and/or Copilot CLI in the same command:
 
 ```bash
-pbcopy < ~/.config/slack-browser-mcp/token
+node server.mjs --setup --write=vscode       # VS Code User mcp.json
+node server.mjs --setup --write=copilot-cli  # ~/.copilot/mcp-config.json
+node server.mjs --setup --write=all          # Both
 ```
 
 ### 2. Load the unpacked browser extension
@@ -56,9 +60,25 @@ pbcopy < ~/.config/slack-browser-mcp/token
 4. Click the **Slack Browser MCP Bridge** extension icon, paste the bridge token, and click **Save & Connect**.
 5. Open (or reload) an `https://app.slack.com` tab once to initialize the session. Keep the extension enabled in only one browser at a time.
 
-### 3. Configure your MCP client
+### 3. Manual MCP client configuration (if not using `--write`)
 
-Example stdio MCP configuration (e.g. `~/.copilot/mcp-config.json`):
+#### VS Code Copilot
+
+Open Command Palette -> **MCP: Open User Configuration** (or `.vscode/mcp.json` for a single workspace). Note that VS Code uses `"servers"` as the top-level key, and can run concurrently alongside Copilot CLI using the same browser extension:
+
+```json
+{
+  "servers": {
+    "slack": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/absolute/path/to/slack-browser-mcp/server.mjs"]
+    }
+  }
+}
+```
+
+#### Copilot CLI (`~/.copilot/mcp-config.json`) / Claude Desktop
 
 ```json
 {
@@ -70,6 +90,16 @@ Example stdio MCP configuration (e.g. `~/.copilot/mcp-config.json`):
     }
   }
 }
+```
+
+#### Claude Code / Codex CLI
+
+```bash
+# Claude Code
+claude mcp add slack -- node /absolute/path/to/slack-browser-mcp/server.mjs
+
+# Codex CLI
+codex mcp add slack -- node /absolute/path/to/slack-browser-mcp/server.mjs
 ```
 
 Set `SLACK_BROWSER_MCP_PORT` (and the port field in the extension popup) if you need to change the default port (`17389`).
