@@ -113,7 +113,7 @@ cd slack-browser-mcp
 git pull
 ```
 
-- **If `extension/` changed**: Open `chrome://extensions` or `edge://extensions`, click **Reload** on **Slack Browser MCP Bridge**, and open or reload an `https://app.slack.com` tab once to re-seed the session cache.
+- **If `extension/` changed**: Open `chrome://extensions` or `edge://extensions` and click **Reload** on **Slack Browser MCP Bridge**. Already-open `https://app.slack.com` tabs are auto-injected on the next call (no tab reload needed).
 - **If `server.mjs` changed**: Restart your MCP client (e.g. restart Copilot CLI or run **MCP: Restart Server** in VS Code). Your existing bridge token at `~/.config/slack-browser-mcp/token` is preserved.
 
 ## Tests

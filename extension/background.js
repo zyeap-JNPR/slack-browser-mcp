@@ -71,7 +71,14 @@ async function executeInSlackTab(method, params) {
     }
   }
   try {
-    const res = await chrome.tabs.sendMessage(tab.id, { type: "SLACK_READ", method, params });
+    let res;
+    try {
+      res = await chrome.tabs.sendMessage(tab.id, { type: "SLACK_READ", method, params });
+    } catch {
+      // Auto-inject content.js into already-open Slack tabs after extension install/reload.
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+      res = await chrome.tabs.sendMessage(tab.id, { type: "SLACK_READ", method, params });
+    }
     if (res?.retryInBackground && res.baseUrl && res.token) {
       await chrome.storage.session.set({ slackBaseUrl: res.baseUrl, slackToken: res.token });
       try {

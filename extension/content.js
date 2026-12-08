@@ -52,10 +52,13 @@ async function callSlackApi(method, params) {
   return { ok: true, data: await resp.json() };
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type !== "SLACK_READ") return false;
-  callSlackApi(msg.method, msg.params)
-    .then((res) => sendResponse(res))
-    .catch((err) => sendResponse({ ok: false, error: err.message }));
-  return true;
-});
+if (!globalThis.__slackBrowserMcpLoaded) {
+  globalThis.__slackBrowserMcpLoaded = true;
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type !== "SLACK_READ") return false;
+    callSlackApi(msg.method, msg.params)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  });
+}

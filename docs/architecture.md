@@ -76,7 +76,7 @@ flowchart LR
 | **No Slack tokens on disk** | `xoxc-` stays inside browser memory (`localStorage` / `chrome.storage.session`); cookies (`d`, `dbd`, etc.) stay in the browser's cookie jar and are never read or exported. |
 | **Localhost bridge auth** | Bound strictly to `127.0.0.1`. All endpoints (`/health`, `/poll`, `/reply`, `/call`) require `X-Bridge-Token` matching `~/.config/slack-browser-mcp/token` (`0600`) via `crypto.timingSafeEqual`. |
 | **3-layer read-only allowlist** | `ALLOWED_METHODS` is enforced independently in `server.mjs`, `extension/background.js`, and `extension/content.js`. Any non-allowlisted or write method is rejected at every layer. |
-| **Scoped browser permissions** | `extension/manifest.json` grants access only to `https://app.slack.com/*`, `https://*.slack.com/*`, and `http://127.0.0.1/*` with `storage`, `tabs`, and `alarms`. |
+| **Scoped browser permissions** | `extension/manifest.json` grants access only to `https://app.slack.com/*`, `https://*.slack.com/*`, and `http://127.0.0.1/*` with `storage`, `tabs`, `alarms`, and `scripting`. |
 | **Zero runtime dependencies** | Uses only Node.js built-ins and standard Chromium MV3 APIs, minimizing supply-chain surface. |
 
 ## Why HTTP Long-Poll Instead of WebSocket?
