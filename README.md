@@ -104,6 +104,18 @@ codex mcp add slack -- node /absolute/path/to/slack-browser-mcp/server.mjs
 
 Set `SLACK_BROWSER_MCP_PORT` (and the port field in the extension popup) if you need to change the default port (`17389`).
 
+## Updating
+
+After pulling new changes:
+
+```bash
+cd slack-browser-mcp
+git pull
+```
+
+- **If `extension/` changed**: Open `chrome://extensions` or `edge://extensions`, click **Reload** on **Slack Browser MCP Bridge**, and open or reload an `https://app.slack.com` tab once to re-seed the session cache.
+- **If `server.mjs` changed**: Restart your MCP client (e.g. restart Copilot CLI or run **MCP: Restart Server** in VS Code). Your existing bridge token at `~/.config/slack-browser-mcp/token` is preserved.
+
 ## Tests
 
 All tests run completely offline using Node's built-in test runner:
