@@ -47,7 +47,7 @@ async function callSlackApi(method, params) {
     return { ok: false, retryInBackground: true, baseUrl, token, error: `${err.message} (${baseUrl})` };
   }
   if (!resp.ok) {
-    throw new Error(`Slack HTTP ${resp.status} (${baseUrl}${method})`);
+    return { ok: false, status: resp.status, baseUrl, error: `Slack HTTP ${resp.status} (${baseUrl}${method})` };
   }
   return { ok: true, data: await resp.json(), baseUrl, token };
 }

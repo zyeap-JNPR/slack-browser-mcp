@@ -1,4 +1,5 @@
 const DEFAULT_PORT = 17389;
+const AUTH_ERRORS = new Set(["invalid_auth", "not_authed", "token_revoked"]);
 const ALLOWED_METHODS = new Set([
   "auth.test",
   "users.conversations",
@@ -47,27 +48,59 @@ async function fetchInBackground(baseUrl, token, method, params) {
     credentials: "include",
   });
   if (!resp.ok) {
-    return { ok: false, error: `Slack HTTP ${resp.status} (${baseUrl}${method})` };
+    return { ok: false, status: resp.status, error: `Slack HTTP ${resp.status} (${baseUrl}${method})` };
   }
   return { ok: true, data: await resp.json() };
+}
+
+function isAuthError(res) {
+  return (
+    res?.status === 401 ||
+    res?.status === 403 ||
+    (res?.ok && res.data?.ok === false && AUTH_ERRORS.has(res.data.error))
+  );
+}
+
+async function refreshSessionInBackground(fallbackBaseUrl) {
+  const resp = await fetch("https://app.slack.com/client", { credentials: "include" });
+  if (!resp.ok) return null;
+  const html = await resp.text();
+  const tokenMatch = html.match(/\\?"api_token\\?"\s*:\s*\\?"(xoxc-[^"\\]+)\\?"/);
+  if (!tokenMatch) return null;
+  const urlMatch = html.match(/\\?"url\\?"\s*:\s*\\?"(https:(?:\\\/|\/){2}(?!app\.|api\.|files\.)[a-z0-9-]+\.slack\.com(?:\\\/|\/)?)\\?"/i);
+  const rawUrl = urlMatch ? urlMatch[1].replace(/\\\//g, "/") : null;
+  const baseUrl = rawUrl ? rawUrl.replace(/\/?$/, "/api/") : fallbackBaseUrl || "https://slack.com/api/";
+  const session = { slackBaseUrl: baseUrl, slackToken: tokenMatch[1] };
+  await chrome.storage.session.set(session);
+  return session;
+}
+
+async function fetchWithRefresh(baseUrl, token, method, params) {
+  let res = baseUrl && token ? await fetchInBackground(baseUrl, token, method, params) : null;
+  if (!res || isAuthError(res)) {
+    const refreshed = await refreshSessionInBackground(baseUrl).catch(() => null);
+    if (!refreshed) {
+      await chrome.storage.session.remove(["slackBaseUrl", "slackToken"]);
+      return res || { ok: false, error: "Slack session expired or not signed in; open https://app.slack.com in browser to re-authenticate." };
+    }
+    res = await fetchInBackground(refreshed.slackBaseUrl, refreshed.slackToken, method, params);
+    if (isAuthError(res)) {
+      await chrome.storage.session.remove(["slackBaseUrl", "slackToken"]);
+    }
+  }
+  return res;
 }
 
 async function executeInSlackTab(method, params) {
   const tab = await findSlackTab();
   if (!tab) {
-    // Fallback to RAM-only session cache when Slack tab is closed (browser still open).
+    // Fallback to RAM-only session cache (or headless refresh if d cookie is still valid).
     const { slackBaseUrl, slackToken } = await chrome.storage.session.get(["slackBaseUrl", "slackToken"]);
-    if (!slackBaseUrl || !slackToken) {
-      return { ok: false, error: "No open https://app.slack.com tab found (open once to initialize session cache)." };
-    }
     try {
-      const res = await fetchInBackground(slackBaseUrl, slackToken, method, params);
-      if (res.ok && res.data?.ok === false && ["invalid_auth", "not_authed", "token_revoked"].includes(res.data.error)) {
-        await chrome.storage.session.remove(["slackBaseUrl", "slackToken"]);
-      }
-      return res;
+      const res = await fetchWithRefresh(slackBaseUrl, slackToken, method, params);
+      return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error };
     } catch (bgErr) {
-      return { ok: false, error: `Background fetch failed (${slackBaseUrl}${method}): ${bgErr.message}` };
+      return { ok: false, error: `Background fetch failed (${method}): ${bgErr.message}` };
     }
   }
   try {
@@ -84,10 +117,20 @@ async function executeInSlackTab(method, params) {
     }
     if (res?.retryInBackground && res.baseUrl && res.token) {
       try {
-        return await fetchInBackground(res.baseUrl, res.token, method, params);
+        const bgRes = await fetchWithRefresh(res.baseUrl, res.token, method, params);
+        return bgRes.ok ? { ok: true, data: bgRes.data } : { ok: false, error: bgRes.error };
       } catch (bgErr) {
         return { ok: false, error: `Background fetch failed (${res.baseUrl}${method}): ${bgErr.message}` };
       }
+    }
+    if (isAuthError(res)) {
+      const refreshed = await refreshSessionInBackground(res.baseUrl).catch(() => null);
+      if (refreshed) {
+        const retry = await fetchInBackground(refreshed.slackBaseUrl, refreshed.slackToken, method, params);
+        if (isAuthError(retry)) await chrome.storage.session.remove(["slackBaseUrl", "slackToken"]);
+        return retry.ok ? { ok: true, data: retry.data } : { ok: false, error: retry.error };
+      }
+      await chrome.storage.session.remove(["slackBaseUrl", "slackToken"]);
     }
     return res?.ok ? { ok: true, data: res.data } : { ok: false, error: res?.error || "Unknown tab error" };
   } catch (err) {
