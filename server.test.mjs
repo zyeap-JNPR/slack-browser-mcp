@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import { createBridge, handleRpc, mergeMcpConfig, TOOLS } from "./server.mjs";
 
 test("MCP initialize and tools/list expose read-only tools", async () => {
@@ -149,4 +150,106 @@ test("mergeMcpConfig preserves existing entries and writes slack config", () => 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("extension background falls back on closed, discarded, and unreachable tabs without leaking tokens", async () => {
+  const bgCode = fs.readFileSync(new URL("./extension/background.js", import.meta.url), "utf8");
+  const localStore = {};
+  const sessionStore = {
+    slackTeamId: "T111111",
+    slackBaseUrl: "https://ws1.slack.com/api/",
+    slackToken: "xoxc-ws1-cached",
+  };
+  let mockTabs = [];
+  let sendMessageImpl = async () => {
+    throw new Error("tab unreachable");
+  };
+  const fetchedUrls = [];
+
+  const makeStorage = (store) => ({
+    async get(keys) {
+      const out = {};
+      for (const k of keys) if (k in store) out[k] = store[k];
+      return out;
+    },
+    async set(obj) {
+      Object.assign(store, obj);
+    },
+    async remove(keys) {
+      for (const k of keys) delete store[k];
+    },
+  });
+
+  const ctx = vm.createContext({
+    AbortSignal,
+    FormData,
+    setTimeout,
+    clearTimeout,
+    fetch: async (url, opts) => {
+      fetchedUrls.push(url);
+      if (url === "https://app.slack.com/client/T222222") {
+        return {
+          ok: true,
+          text: async () => `{"api_token":"xoxc-ws2-fresh","url":"https://ws2.slack.com/"}`,
+        };
+      }
+      if (url === "https://ws2.slack.com/api/auth.test") {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, team_id: "T222222", tokenSeen: opts.body.get("token") === "xoxc-ws2-fresh" }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => "" };
+    },
+    chrome: {
+      storage: {
+        local: makeStorage(localStore),
+        session: makeStorage(sessionStore),
+        onChanged: { addListener() {} },
+      },
+      tabs: {
+        async query(q) {
+          return q.active && q.lastFocusedWindow ? mockTabs.filter((t) => t.active && t.focused) : mockTabs;
+        },
+        sendMessage: (...args) => sendMessageImpl(...args),
+      },
+      scripting: {
+        async executeScript() {
+          throw new Error("cannot inject");
+        },
+      },
+      alarms: { create() {}, onAlarm: { addListener() {} } },
+      runtime: { onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+    },
+  });
+
+  vm.runInContext(bgCode, ctx);
+
+  // 1. Discarded tab for workspace T222222 must NOT serve cached T111111 session.
+  mockTabs = [{ id: 1, url: "https://app.slack.com/client/T222222/C1", active: true, focused: true, discarded: true }];
+  const res1 = await ctx.executeInSlackTab("auth.test", {});
+  assert.equal(res1.ok, true);
+  assert.equal(res1.data.team_id, "T222222");
+  assert.equal(res1.data.tokenSeen, true);
+  assert.equal(localStore.lastTeamId, "T222222");
+  assert.equal(localStore.lastWorkspaceUrl, "https://ws2.slack.com/");
+
+  // 2. Closed tab after browser restart (empty storage.session) refreshes via persisted non-secret metadata.
+  mockTabs = [];
+  delete sessionStore.slackToken;
+  delete sessionStore.slackBaseUrl;
+  delete sessionStore.slackTeamId;
+  const res2 = await ctx.executeInSlackTab("auth.test", {});
+  assert.equal(res2.ok, true);
+  assert.equal(res2.data.team_id, "T222222");
+
+  // 3. Unreachable/stale open tab falls back to background instead of failing.
+  mockTabs = [{ id: 2, url: "https://app.slack.com/client/T222222/C1", active: true, focused: true, discarded: false }];
+  const res3 = await ctx.executeInSlackTab("auth.test", {});
+  assert.equal(res3.ok, true);
+  assert.equal(res3.data.team_id, "T222222");
+
+  // Security invariant: no xoxc- token ever persisted in chrome.storage.local.
+  assert.equal(JSON.stringify(localStore).includes("xoxc-"), false);
+  assert.equal(fetchedUrls.includes("https://app.slack.com/client/T222222"), true);
 });
