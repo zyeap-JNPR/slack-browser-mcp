@@ -9,7 +9,7 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_PORT = Number(process.env.SLACK_BROWSER_MCP_PORT || 17389);
-const REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = clampInt(process.env.SLACK_BROWSER_MCP_TIMEOUT_MS, 1_000, 300_000, 30_000);
 const POLL_TIMEOUT_MS = 25_000;
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
 
@@ -257,6 +257,7 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
   const waiters = [];
   const pending = new Map();
   let owner = false;
+  let lastPollAt = null;
 
   function dispatch(method, params) {
     if (!ALLOWED_METHODS.has(method)) {
@@ -265,17 +266,26 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
     const id = crypto.randomUUID();
     const job = { id, method, params };
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const entry = { resolve, reject, timer: null, pickedUp: false };
+      entry.timer = setTimeout(() => {
         pending.delete(id);
         const idx = queue.indexOf(job);
         if (idx >= 0) queue.splice(idx, 1);
-        reject(new Error("Timed out waiting for browser extension. Is Chrome/Edge open with the Slack tab and extension enabled?"));
+        const sec = Math.round(requestTimeoutMs / 1000);
+        reject(
+          new Error(
+            entry.pickedUp
+              ? `Extension picked up Slack request (${method}) but timed out after ${sec}s.`
+              : `Timed out after ${sec}s waiting for browser extension to poll. Is Chrome/Edge open with the extension enabled?`
+          )
+        );
       }, requestTimeoutMs);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, entry);
 
       if (waiters.length > 0) {
         const w = waiters.shift();
         clearTimeout(w.timer);
+        entry.pickedUp = true;
         w.res.writeHead(200, { "Content-Type": "application/json" });
         w.res.end(JSON.stringify(job));
       } else {
@@ -293,13 +303,24 @@ export function createBridge({ token, port = DEFAULT_PORT, pollTimeoutMs = POLL_
 
     if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          extensionConnected: waiters.length > 0,
+          lastPollAt,
+          pendingJobs: pending.size,
+          queuedJobs: queue.length,
+        })
+      );
       return;
     }
 
     if (req.method === "GET" && req.url === "/poll") {
+      lastPollAt = Date.now();
       if (queue.length > 0) {
         const job = queue.shift();
+        const entry = pending.get(job.id);
+        if (entry) entry.pickedUp = true;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(job));
         return;

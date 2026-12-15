@@ -1,6 +1,7 @@
 const DEFAULT_PORT = 17389;
-const TAB_MSG_TIMEOUT_MS = 5_000;
+const TAB_MSG_TIMEOUT_MS = 15_000;
 const FETCH_TIMEOUT_MS = 12_000;
+const MAX_INFLIGHT = 4;
 const TEAM_ID_RE = /^[A-Z0-9]{6,20}$/;
 const WORKSPACE_URL_RE = /^https:\/\/(?!app\.|api\.|files\.)[a-z0-9-]+\.slack\.com\/$/i;
 const AUTH_ERRORS = new Set(["invalid_auth", "not_authed", "token_revoked"]);
@@ -16,6 +17,8 @@ const ALLOWED_METHODS = new Set([
   "usergroups.list",
 ]);
 let polling = false;
+let inflight = 0;
+const slotWaiters = [];
 
 function extractTeamId(url) {
   const match = typeof url === "string" && url.match(/^https:\/\/app\.slack\.com\/client\/([A-Z0-9]{6,20})\b/);
@@ -189,6 +192,28 @@ async function bgFallback(method, params, targetTeamId) {
 async function executeInSlackTab(method, params) {
   const tab = await findSlackTab();
   const tabTeamId = extractTeamId(tab?.url);
+  const { slackBaseUrl, slackToken, slackTeamId } = await chrome.storage.session.get([
+    "slackBaseUrl",
+    "slackToken",
+    "slackTeamId",
+  ]);
+  const canUseCache = Boolean(
+    slackBaseUrl && slackToken && (!tabTeamId || !slackTeamId || slackTeamId === tabTeamId)
+  );
+  if (canUseCache) {
+    try {
+      const bgRes = await fetchWithRefresh(slackBaseUrl, slackToken, method, params, {
+        teamId: tabTeamId || slackTeamId,
+        workspaceUrl: toWorkspaceUrl(slackBaseUrl),
+      });
+      if (bgRes.ok) return { ok: true, data: bgRes.data };
+      if (!tab || tab.discarded) return { ok: false, error: bgRes.error };
+    } catch (bgErr) {
+      if (!tab || tab.discarded) {
+        return { ok: false, error: `Background fetch failed (${method}): ${bgErr.message}` };
+      }
+    }
+  }
   if (!tab || tab.discarded) {
     return bgFallback(method, params, tabTeamId);
   }
@@ -244,11 +269,37 @@ async function executeInSlackTab(method, params) {
   }
 }
 
+function runJob(job, token, port) {
+  inflight++;
+  executeInSlackTab(job.method, job.params || {})
+    .catch((err) => ({ ok: false, error: err.message }))
+    .then((result) =>
+      fetch(`http://127.0.0.1:${port}/reply`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Token": token,
+        },
+        body: JSON.stringify({ id: job.id, ...result }),
+      }).catch(() => {})
+    )
+    .finally(() => {
+      inflight--;
+      const next = slotWaiters.shift();
+      if (next) next();
+    });
+}
+
 async function pollLoop() {
   if (polling) return;
   polling = true;
   try {
     while (true) {
+      if (inflight >= MAX_INFLIGHT) {
+        await new Promise((r) => slotWaiters.push(r));
+        continue;
+      }
+
       const { token, port } = await getConfig();
       if (!token) {
         await setStatus("Not configured (paste bridge token)");
@@ -280,16 +331,7 @@ async function pollLoop() {
       }
 
       const job = await resp.json();
-      const result = await executeInSlackTab(job.method, job.params || {});
-
-      await fetch(`http://127.0.0.1:${port}/reply`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Bridge-Token": token,
-        },
-        body: JSON.stringify({ id: job.id, ...result }),
-      }).catch(() => {});
+      runJob(job, token, port);
     }
   } finally {
     polling = false;

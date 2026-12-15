@@ -243,13 +243,58 @@ test("extension background falls back on closed, discarded, and unreachable tabs
   assert.equal(res2.ok, true);
   assert.equal(res2.data.team_id, "T222222");
 
-  // 3. Unreachable/stale open tab falls back to background instead of failing.
+  // 3. Open tab matching cached workspace serves directly from background without tab IPC.
+  let tabMsgCalls = 0;
+  sendMessageImpl = async () => {
+    tabMsgCalls++;
+    throw new Error("tab unreachable");
+  };
   mockTabs = [{ id: 2, url: "https://app.slack.com/client/T222222/C1", active: true, focused: true, discarded: false }];
   const res3 = await ctx.executeInSlackTab("auth.test", {});
   assert.equal(res3.ok, true);
   assert.equal(res3.data.team_id, "T222222");
+  assert.equal(tabMsgCalls, 0);
+
+  // 4. Unreachable/stale open tab with cold session cache still falls back to background.
+  delete sessionStore.slackToken;
+  delete sessionStore.slackBaseUrl;
+  delete sessionStore.slackTeamId;
+  const res4 = await ctx.executeInSlackTab("auth.test", {});
+  assert.equal(res4.ok, true);
+  assert.equal(res4.data.team_id, "T222222");
+  assert.equal(tabMsgCalls, 1);
 
   // Security invariant: no xoxc- token ever persisted in chrome.storage.local.
   assert.equal(JSON.stringify(localStore).includes("xoxc-"), false);
   assert.equal(fetchedUrls.includes("https://app.slack.com/client/T222222"), true);
+});
+
+test("bridge distinguishes unpolled vs picked-up timeouts and reports health status", async () => {
+  const token = "0123456789abcdef0123456789abcdef";
+  const bridge = createBridge({ token, port: 0, pollTimeoutMs: 500, requestTimeoutMs: 80 });
+  const { port } = await bridge.start();
+  try {
+    const h0 = await (await fetch(`http://127.0.0.1:${port}/health`, { headers: { "X-Bridge-Token": token } })).json();
+    assert.equal(h0.ok, true);
+    assert.equal(h0.extensionConnected, false);
+    assert.equal(h0.lastPollAt, null);
+
+    // Unpolled timeout
+    await assert.rejects(() => bridge.dispatch("auth.test", {}), /waiting for browser extension to poll/);
+
+    // Picked-up timeout (poller grabs job and never replies)
+    const pollPromise = fetch(`http://127.0.0.1:${port}/poll`, { headers: { "X-Bridge-Token": token } });
+    // Wait briefly so waiter is registered and visible on /health
+    await new Promise((r) => setTimeout(r, 15));
+    const h1 = await (await fetch(`http://127.0.0.1:${port}/health`, { headers: { "X-Bridge-Token": token } })).json();
+    assert.equal(h1.extensionConnected, true);
+    assert.equal(typeof h1.lastPollAt, "number");
+
+    const callPromise = bridge.dispatch("search.messages", { query: "test" });
+    const pollResp = await pollPromise;
+    assert.equal(pollResp.status, 200);
+    await assert.rejects(() => callPromise, /Extension picked up Slack request \(search\.messages\) but timed out/);
+  } finally {
+    await bridge.close();
+  }
 });

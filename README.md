@@ -102,7 +102,7 @@ claude mcp add slack -- node /absolute/path/to/slack-browser-mcp/server.mjs
 codex mcp add slack -- node /absolute/path/to/slack-browser-mcp/server.mjs
 ```
 
-Set `SLACK_BROWSER_MCP_PORT` (and the port field in the extension popup) if you need to change the default port (`17389`).
+Set `SLACK_BROWSER_MCP_PORT` (and the port field in the extension popup) if you need to change the default port (`17389`). Set `SLACK_BROWSER_MCP_TIMEOUT_MS` (default `30000`, range `1000`–`300000`) to adjust the per-request timeout.
 
 ## Updating
 
