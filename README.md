@@ -116,6 +116,13 @@ git pull
 - **If `extension/` changed**: Open `chrome://extensions` or `edge://extensions` and click **Reload** on **Slack Browser MCP Bridge**. Already-open `https://app.slack.com` tabs are auto-injected on the next call (no tab reload needed).
 - **If `server.mjs` changed**: Restart your MCP client (e.g. restart Copilot CLI or run **MCP: Restart Server** in VS Code). Your existing bridge token at `~/.config/slack-browser-mcp/token` is preserved.
 
+## Troubleshooting
+
+- **Waking a suspended extension**: Chrome/Edge may suspend Manifest V3 service workers after inactivity. Click the **Slack Browser MCP Bridge** toolbar icon to immediately wake the service worker and resume polling (clicking **Save & Connect** also forces a reconnect even if the token and port did not change).
+- **Timeout diagnostics**:
+  - `Timed out ... waiting for browser extension to poll`: the extension did not pick up the job (browser closed, service worker asleep, or bridge token mismatch). Click the extension icon to wake it and check its status.
+  - `Extension picked up Slack request (...) but timed out`: the extension received the job, but Slack took longer than the request timeout. Reduce query size (e.g. lower `count`) or raise `SLACK_BROWSER_MCP_TIMEOUT_MS`.
+
 ## Tests
 
 All tests run completely offline using Node's built-in test runner:
