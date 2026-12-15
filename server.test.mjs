@@ -219,7 +219,11 @@ test("extension background falls back on closed, discarded, and unreachable tabs
         },
       },
       alarms: { create() {}, onAlarm: { addListener() {} } },
-      runtime: { onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+      runtime: {
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onMessage: { addListener() {} },
+      },
     },
   });
 

@@ -354,6 +354,13 @@ chrome.alarms.onAlarm.addListener(() => pollLoop());
 chrome.storage.onChanged.addListener((changes) => {
   if (changes.bridgeToken || changes.bridgePort) pollLoop();
 });
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type !== "WAKE") return false;
+  ensureAlarm();
+  pollLoop();
+  sendResponse({ ok: true });
+  return false;
+});
 
 ensureAlarm();
 pollLoop();

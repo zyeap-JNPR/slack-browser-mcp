@@ -12,10 +12,17 @@ chrome.storage.onChanged.addListener((changes) => {
   if (changes.status) statusEl.textContent = changes.status.newValue;
 });
 
+function wake() {
+  chrome.runtime.sendMessage({ type: "WAKE" }).catch(() => {});
+}
+
+wake();
+
 document.getElementById("save").addEventListener("click", async () => {
   await chrome.storage.local.set({
     bridgeToken: tokenEl.value.trim(),
     bridgePort: Number(portEl.value) || 17389,
   });
   statusEl.textContent = "Saved — connecting...";
+  wake();
 });
