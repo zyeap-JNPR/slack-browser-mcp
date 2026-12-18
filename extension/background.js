@@ -1,6 +1,10 @@
 const DEFAULT_PORT = 17389;
 const TAB_MSG_TIMEOUT_MS = 15_000;
 const FETCH_TIMEOUT_MS = 12_000;
+const REFRESH_FETCH_TIMEOUT_MS = 5_000;
+const TAB_REFRESH_TIMEOUT_MS = 15_000;
+const TAB_POLL_INTERVAL_MS = 600;
+const AUTH_RETRY_COOLDOWN_MS = 2_000;
 const MAX_INFLIGHT = 4;
 const TEAM_ID_RE = /^[A-Z0-9]{6,20}$/;
 const WORKSPACE_URL_RE = /^https:\/\/(?!app\.|api\.|files\.)[a-z0-9-]+\.slack\.com\/$/i;
@@ -19,10 +23,20 @@ const ALLOWED_METHODS = new Set([
 let polling = false;
 let inflight = 0;
 const slotWaiters = [];
+const inflightRefreshes = new Map();
+let pendingAuthTabId = null;
 
 function extractTeamId(url) {
   const match = typeof url === "string" && url.match(/^https:\/\/app\.slack\.com\/client\/([A-Z0-9]{6,20})\b/);
   return match ? match[1] : null;
+}
+
+function isSlackClientUrl(url) {
+  return typeof url === "string" && /^https:\/\/app\.slack\.com\/client(?:\/|$|\?)/.test(url);
+}
+
+function isInteractiveAuthUrl(url) {
+  return typeof url === "string" && /^https:\/\//i.test(url) && !isSlackClientUrl(url);
 }
 
 function toWorkspaceUrl(url) {
@@ -40,8 +54,30 @@ async function saveWorkspaceMeta(teamId, baseUrl) {
   if (Object.keys(patch).length) await chrome.storage.local.set(patch);
 }
 
+async function storeSession(session) {
+  await chrome.storage.session.set(session);
+  await saveWorkspaceMeta(session.slackTeamId, session.slackBaseUrl);
+}
+
+function clearPendingAuthTab(tab) {
+  if (pendingAuthTabId === null) return;
+  const closeId = tab && tab.id === pendingAuthTabId && !tab.active ? tab.id : null;
+  pendingAuthTabId = null;
+  if (closeId !== null) chrome.tabs.remove(closeId).catch(() => {});
+  setStatus("Connected").catch(() => {});
+}
+
 async function setStatus(text) {
   await chrome.storage.local.set({ status: text, updatedAt: Date.now() });
+  if (!chrome.action?.setBadgeText) return;
+  const badge =
+    text === "Connected"
+      ? { text: "", color: "#2EB67D" }
+      : /^Waiting/i.test(text)
+        ? { text: "...", color: "#D97706" }
+        : { text: "!", color: "#DC2626" };
+  chrome.action.setBadgeText({ text: badge.text }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor?.({ color: badge.color }).catch(() => {});
 }
 
 async function getConfig() {
@@ -105,10 +141,21 @@ function isAuthError(res) {
   );
 }
 
+async function sendSlackReadToTab(tabId, method, params, timeoutMs = TAB_MSG_TIMEOUT_MS) {
+  try {
+    return await sendMessageWithTimeout(tabId, { type: "SLACK_READ", method, params }, timeoutMs);
+  } catch {
+    // Auto-inject content.js into already-open Slack tabs after extension install/reload.
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+    return await sendMessageWithTimeout(tabId, { type: "SLACK_READ", method, params }, timeoutMs);
+  }
+}
+
 async function refreshSessionInBackground({ teamId, workspaceUrl, fallbackBaseUrl } = {}) {
   const validTeamId = teamId && TEAM_ID_RE.test(teamId) ? teamId : null;
   const validWsUrl = toWorkspaceUrl(workspaceUrl);
   const candidates = [
+    validWsUrl ? `${validWsUrl}ssb/redirect` : null,
     validTeamId ? `https://app.slack.com/client/${validTeamId}` : null,
     validWsUrl,
     "https://app.slack.com/client",
@@ -119,7 +166,7 @@ async function refreshSessionInBackground({ teamId, workspaceUrl, fallbackBaseUr
     try {
       resp = await fetch(targetUrl, {
         credentials: "include",
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS),
       });
     } catch {
       continue;
@@ -135,34 +182,231 @@ async function refreshSessionInBackground({ teamId, workspaceUrl, fallbackBaseUr
     const resolvedWsUrl = validWsUrl || extractedWsUrl;
     const baseUrl = resolvedWsUrl ? `${resolvedWsUrl}api/` : fallbackBaseUrl || "https://slack.com/api/";
     const session = { slackBaseUrl: baseUrl, slackToken: tokenMatch[1], slackTeamId: validTeamId };
-    await chrome.storage.session.set(session);
-    await saveWorkspaceMeta(validTeamId, baseUrl);
+    await storeSession(session);
     return session;
   }
   return null;
 }
 
+async function findNormalWindowId() {
+  if (!chrome.windows?.getAll) return undefined;
+  const wins = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+  if (!wins.length) return null;
+  const target =
+    wins.find((w) => w.focused && w.state !== "minimized") ||
+    wins.find((w) => w.state !== "minimized") ||
+    wins[0];
+  return target.id;
+}
+
+async function readValidatedSessionFromTab(tab, hint = {}) {
+  let res;
+  try {
+    res = await sendSlackReadToTab(tab.id, "auth.test", {}, REFRESH_FETCH_TIMEOUT_MS);
+  } catch {
+    return null;
+  }
+  if (!res?.baseUrl || !res?.token) return null;
+  const resolvedTeamId = res.teamId || extractTeamId(tab.url) || hint.teamId || null;
+  if (hint.teamId && resolvedTeamId && resolvedTeamId !== hint.teamId) return null;
+
+  let authed = Boolean(res.ok && res.data?.ok === true);
+  if (!authed && res.retryInBackground) {
+    try {
+      const bgRes = await fetchInBackground(res.baseUrl, res.token, "auth.test", {});
+      authed = Boolean(bgRes.ok && bgRes.data?.ok === true);
+    } catch {
+      authed = false;
+    }
+  }
+  if (!authed) return null;
+  return { slackBaseUrl: res.baseUrl, slackToken: res.token, slackTeamId: resolvedTeamId };
+}
+
+async function closeTabIfInactive(tabId) {
+  const latest = await chrome.tabs.get(tabId).catch(() => null);
+  if (latest && !latest.active) await chrome.tabs.remove(tabId).catch(() => {});
+}
+
+function waitForTabSession(tabId, hint = {}, timeoutMs = TAB_REFRESH_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let probing = false;
+    let lastFailedAt = 0;
+    let pollTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(pollTimer);
+      chrome.tabs.onUpdated?.removeListener(onUpdated);
+      chrome.tabs.onRemoved?.removeListener(onRemoved);
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const schedulePoll = () => {
+      if (settled) return;
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => probe(false), TAB_POLL_INTERVAL_MS);
+    };
+
+    const probe = async (force = false) => {
+      if (settled || probing) return;
+      if (!force && Date.now() - lastFailedAt < AUTH_RETRY_COOLDOWN_MS) {
+        schedulePoll();
+        return;
+      }
+      probing = true;
+      try {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (settled) return;
+        if (!tab) {
+          if (pendingAuthTabId === tabId) pendingAuthTabId = null;
+          finish({ session: null, requiresInteraction: false });
+          return;
+        }
+        if (!isSlackClientUrl(tab.url) || tab.status !== "complete") return;
+        const session = await readValidatedSessionFromTab(tab, hint);
+        if (settled) return;
+        if (session) {
+          settled = true;
+          cleanup();
+          await storeSession(session);
+          pendingAuthTabId = null;
+          await closeTabIfInactive(tabId);
+          resolve({ session, requiresInteraction: false });
+        } else {
+          lastFailedAt = Date.now();
+        }
+      } finally {
+        probing = false;
+        if (!settled) schedulePoll();
+      }
+    };
+
+    const onUpdated = (id, info) => {
+      if (id !== tabId) return;
+      if (info?.status === "complete") probe(true);
+    };
+
+    const onRemoved = (id) => {
+      if (id !== tabId) return;
+      if (pendingAuthTabId === tabId) pendingAuthTabId = null;
+      finish({ session: null, requiresInteraction: false });
+    };
+
+    chrome.tabs.onUpdated?.addListener(onUpdated);
+    chrome.tabs.onRemoved?.addListener(onRemoved);
+    const timer = setTimeout(async () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const latest = await chrome.tabs.get(tabId).catch(() => null);
+      if (latest && isInteractiveAuthUrl(latest.url)) {
+        pendingAuthTabId = tabId;
+        resolve({ session: null, requiresInteraction: true });
+        return;
+      }
+      if (pendingAuthTabId === tabId) pendingAuthTabId = null;
+      await closeTabIfInactive(tabId);
+      resolve({ session: null, requiresInteraction: false });
+    }, timeoutMs);
+
+    probe(true);
+  });
+}
+
+async function refreshSessionViaTab(hint = {}) {
+  if (!chrome.tabs?.create || !chrome.tabs?.get) {
+    return { session: null, requiresInteraction: false };
+  }
+  const validTeamId = hint.teamId && TEAM_ID_RE.test(hint.teamId) ? hint.teamId : null;
+  const validWsUrl = toWorkspaceUrl(hint.workspaceUrl);
+  const normalizedHint = { ...hint, teamId: validTeamId, workspaceUrl: validWsUrl };
+
+  if (pendingAuthTabId !== null) {
+    const existingTab = await chrome.tabs.get(pendingAuthTabId).catch(() => null);
+    if (!existingTab) {
+      pendingAuthTabId = null;
+    } else if (isSlackClientUrl(existingTab.url)) {
+      return waitForTabSession(existingTab.id, normalizedHint);
+    } else {
+      return { session: null, requiresInteraction: true };
+    }
+  }
+
+  const windowId = await findNormalWindowId();
+  if (windowId === null) return { session: null, requiresInteraction: false };
+
+  const targetUrl = validTeamId
+    ? `https://app.slack.com/client/${validTeamId}`
+    : validWsUrl || "https://app.slack.com/client";
+  const createOpts = { url: targetUrl, active: false };
+  if (windowId !== undefined) createOpts.windowId = windowId;
+
+  const created = await chrome.tabs.create(createOpts);
+  return waitForTabSession(created.id, normalizedHint);
+}
+
+function refreshSession(hint = {}) {
+  const validTeamId = hint.teamId && TEAM_ID_RE.test(hint.teamId) ? hint.teamId : null;
+  const key = validTeamId || toWorkspaceUrl(hint.workspaceUrl) || "default";
+  const existing = inflightRefreshes.get(key);
+  if (existing) return existing;
+
+  const p = (async () => {
+    const fast = await refreshSessionInBackground(hint).catch(() => null);
+    if (fast) {
+      pendingAuthTabId = null;
+      return { session: fast, requiresInteraction: false };
+    }
+    return refreshSessionViaTab(hint).catch(() => ({ session: null, requiresInteraction: false }));
+  })().finally(() => inflightRefreshes.delete(key));
+
+  inflightRefreshes.set(key, p);
+  return p;
+}
+
+async function retryAfterRefresh(method, params, prevRes, hint = {}) {
+  const { session, requiresInteraction } = await refreshSession(hint);
+  if (!session) {
+    await chrome.storage.session.remove(["slackBaseUrl", "slackToken", "slackTeamId"]);
+    if (requiresInteraction) {
+      await setStatus("Sign-in required in opened Slack tab");
+      return {
+        ok: false,
+        error: "Slack session expired and requires interactive sign-in; complete login in the opened browser tab.",
+      };
+    }
+    return (
+      prevRes || {
+        ok: false,
+        error: "Slack session expired or not signed in; open https://app.slack.com in browser to re-authenticate.",
+      }
+    );
+  }
+  const res = await fetchInBackground(session.slackBaseUrl, session.slackToken, method, params);
+  if (isAuthError(res)) {
+    await chrome.storage.session.remove(["slackBaseUrl", "slackToken", "slackTeamId"]);
+  } else if (res.ok) {
+    await setStatus("Connected");
+  }
+  return res;
+}
+
 async function fetchWithRefresh(baseUrl, token, method, params, hint = {}) {
   let res = baseUrl && token ? await fetchInBackground(baseUrl, token, method, params) : null;
   if (!res || isAuthError(res)) {
-    const refreshed = await refreshSessionInBackground({
+    return retryAfterRefresh(method, params, res, {
       teamId: hint.teamId,
       workspaceUrl: hint.workspaceUrl,
       fallbackBaseUrl: baseUrl,
-    }).catch(() => null);
-    if (!refreshed) {
-      await chrome.storage.session.remove(["slackBaseUrl", "slackToken", "slackTeamId"]);
-      return (
-        res || {
-          ok: false,
-          error: "Slack session expired or not signed in; open https://app.slack.com in browser to re-authenticate.",
-        }
-      );
-    }
-    res = await fetchInBackground(refreshed.slackBaseUrl, refreshed.slackToken, method, params);
-    if (isAuthError(res)) {
-      await chrome.storage.session.remove(["slackBaseUrl", "slackToken", "slackTeamId"]);
-    }
+    });
   }
   return res;
 }
@@ -202,12 +446,21 @@ async function executeInSlackTab(method, params) {
   );
   if (canUseCache) {
     try {
-      const bgRes = await fetchWithRefresh(slackBaseUrl, slackToken, method, params, {
-        teamId: tabTeamId || slackTeamId,
-        workspaceUrl: toWorkspaceUrl(slackBaseUrl),
-      });
-      if (bgRes.ok) return { ok: true, data: bgRes.data };
-      if (!tab || tab.discarded) return { ok: false, error: bgRes.error };
+      const bgRes = await fetchInBackground(slackBaseUrl, slackToken, method, params);
+      if (bgRes.ok && !isAuthError(bgRes)) {
+        pendingAuthTabId = null;
+        return { ok: true, data: bgRes.data };
+      }
+      if (!isAuthError(bgRes)) {
+        if (!tab || tab.discarded) return { ok: false, error: bgRes.error };
+      } else if (!tab || tab.discarded) {
+        const refreshedRes = await retryAfterRefresh(method, params, bgRes, {
+          teamId: tabTeamId || slackTeamId,
+          workspaceUrl: toWorkspaceUrl(slackBaseUrl),
+          fallbackBaseUrl: slackBaseUrl,
+        });
+        return refreshedRes.ok ? { ok: true, data: refreshedRes.data } : { ok: false, error: refreshedRes.error };
+      }
     } catch (bgErr) {
       if (!tab || tab.discarded) {
         return { ok: false, error: `Background fetch failed (${method}): ${bgErr.message}` };
@@ -218,22 +471,14 @@ async function executeInSlackTab(method, params) {
     return bgFallback(method, params, tabTeamId);
   }
   try {
-    let res;
-    try {
-      res = await sendMessageWithTimeout(tab.id, { type: "SLACK_READ", method, params });
-    } catch {
-      // Auto-inject content.js into already-open Slack tabs after extension install/reload.
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-      res = await sendMessageWithTimeout(tab.id, { type: "SLACK_READ", method, params });
-    }
+    const res = await sendSlackReadToTab(tab.id, method, params);
     const effectiveTeamId = res?.teamId || tabTeamId;
     if (res?.baseUrl && res?.token) {
-      await chrome.storage.session.set({
+      await storeSession({
         slackBaseUrl: res.baseUrl,
         slackToken: res.token,
         slackTeamId: effectiveTeamId || null,
       });
-      await saveWorkspaceMeta(effectiveTeamId, res.baseUrl);
     }
     if (res?.retryInBackground && res.baseUrl && res.token) {
       try {
@@ -241,28 +486,25 @@ async function executeInSlackTab(method, params) {
           teamId: effectiveTeamId,
           workspaceUrl: toWorkspaceUrl(res.baseUrl),
         });
+        if (bgRes.ok && !isAuthError(bgRes)) clearPendingAuthTab(tab);
         return bgRes.ok ? { ok: true, data: bgRes.data } : { ok: false, error: bgRes.error };
       } catch (bgErr) {
         return { ok: false, error: `Background fetch failed (${res.baseUrl}${method}): ${bgErr.message}` };
       }
     }
     if (isAuthError(res)) {
-      const refreshed = await refreshSessionInBackground({
+      const refreshedRes = await retryAfterRefresh(method, params, res, {
         teamId: effectiveTeamId,
         workspaceUrl: toWorkspaceUrl(res.baseUrl),
         fallbackBaseUrl: res.baseUrl,
-      }).catch(() => null);
-      if (refreshed) {
-        const retry = await fetchInBackground(refreshed.slackBaseUrl, refreshed.slackToken, method, params);
-        if (isAuthError(retry)) await chrome.storage.session.remove(["slackBaseUrl", "slackToken", "slackTeamId"]);
-        return retry.ok ? { ok: true, data: retry.data } : { ok: false, error: retry.error };
-      }
-      await chrome.storage.session.remove(["slackBaseUrl", "slackToken", "slackTeamId"]);
+      });
+      return refreshedRes.ok ? { ok: true, data: refreshedRes.data } : { ok: false, error: refreshedRes.error };
     }
     // Local tab error before reaching Slack (e.g. un-refreshed tab missing localConfig_v2): fall back to background.
     if (!res?.ok && !res?.status) {
       return bgFallback(method, params, effectiveTeamId);
     }
+    if (res.ok) clearPendingAuthTab(tab);
     return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error || "Unknown tab error" };
   } catch {
     return bgFallback(method, params, tabTeamId);
@@ -323,7 +565,7 @@ async function pollLoop() {
         return;
       }
 
-      await setStatus("Connected");
+      if (pendingAuthTabId === null) await setStatus("Connected");
       if (resp.status === 204) continue;
       if (!resp.ok) {
         await new Promise((r) => setTimeout(r, 2000));

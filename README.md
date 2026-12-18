@@ -15,7 +15,7 @@ See [docs/architecture.md](docs/architecture.md) for the end-to-end flow diagram
 - **`server.mjs`**: Zero-dependency Node.js (`>=20`) stdio MCP server + `127.0.0.1:17389` HTTP long-poll bridge. Multiple MCP client sessions are supported automatically via `/call` forwarding.
 - **`extension/`**: Minimal Manifest V3 extension for Chrome and Microsoft Edge, scoped strictly to `https://*.slack.com/*` and `http://127.0.0.1/*`.
 - **Defense-in-depth read-only allowlist**: Enforced independently in `server.mjs`, `extension/background.js`, and `extension/content.js`. Write methods cannot be invoked.
-- **RAM-only session cache**: Once an `https://app.slack.com` tab initializes the session, `{ token, baseUrl }` is cached in `chrome.storage.session` (cleared on browser exit), allowing calls to continue even after closing the Slack tab.
+- **RAM-only session cache & seamless refresh**: Once an `https://app.slack.com` tab initializes the session, `{ token, baseUrl }` is cached in `chrome.storage.session` (cleared on browser exit), allowing calls to continue even after closing the Slack tab. If auth expires, the extension refreshes automatically via background fetch (`/ssb/redirect`) and, when SSO redirect requires JS, a temporary inactive (`active: false`) tab that auto-closes once validated.
 - **Localhost authentication**: All bridge endpoints require a randomly generated `X-Bridge-Token` stored at `~/.config/slack-browser-mcp/token` (`0600`) and verified with `crypto.timingSafeEqual`.
 
 ## Available Tools (Read-Only)

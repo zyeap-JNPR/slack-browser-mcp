@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <style>
     body { font: 13px system-ui, sans-serif; width: 280px; margin: 12px; }
+    .header { display: flex; align-items: center; gap: 8px; }
+    .header img { width: 20px; height: 20px; flex-shrink: 0; }
     label { display: block; margin: 8px 0 4px; font-weight: 600; }
     input { width: 100%; box-sizing: border-box; padding: 6px; font-family: monospace; }
     button { margin-top: 10px; padding: 6px 12px; cursor: pointer; }
@@ -11,7 +13,10 @@
   </style>
 </head>
 <body>
-  <div><strong>Slack Browser MCP Bridge</strong> (Read-Only)</div>
+  <div class="header">
+    <img src="icons/icon32.png" alt="" />
+    <div><strong>Slack Browser MCP Bridge</strong> (Read-Only)</div>
+  </div>
   <label for="token">Bridge Token (~/.config/slack-browser-mcp/token)</label>
   <input id="token" type="password" placeholder="Paste token" />
   <label for="port">Port</label>
